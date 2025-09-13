@@ -1,0 +1,155 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Tasks;
+
+class Program
+{
+    static readonly string AppDataPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "CmdMonitorApp");
+    static readonly string LogFilePath = Path.Combine(AppDataPath, "logs.enc");
+
+    static readonly List<string> dangerousCommands = new() { "del", "format", "net user" };
+    static readonly List<string> dangerousPatterns = new() { "DROP TABLE", "<script>" };
+
+    static List<DateTime> commandTimestamps = new();
+
+    static byte[] aesKey;
+
+    static AesGcm aes;
+
+    static async Task Main()
+    {
+        Directory.CreateDirectory(AppDataPath);
+
+        aesKey = RandomNumberGenerator.GetBytes(32);
+        aes = new AesGcm(aesKey);
+
+        var process = new Process
+        {
+            StartInfo = new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = false
+            }
+        };
+
+        process.OutputDataReceived += (s, e) => { if (e.Data != null) Console.WriteLine(e.Data); };
+        process.ErrorDataReceived += (s, e) => { if (e.Data != null) Console.WriteLine("[ERR] " + e.Data); };
+
+        process.Start();
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+
+        while (true)
+        {
+            Console.Write("> ");
+            string command = Console.ReadLine();
+            if (string.IsNullOrWhiteSpace(command)) continue;
+            if (command.Equals("exit", StringComparison.OrdinalIgnoreCase)) break;
+
+            await process.StandardInput.WriteLineAsync(command);
+            await process.StandardInput.FlushAsync();
+
+            await ProcessCommandAsync(command);
+        }
+
+        process.StandardInput.Close();
+        process.WaitForExit();
+        ClearSensitiveData(aesKey);
+    }
+
+    static async Task ProcessCommandAsync(string command)
+    {
+        DateTime now = DateTime.UtcNow;
+        commandTimestamps.Add(now);
+        CleanupOldTimestamps();
+
+        bool isDangerous = IsDangerousCommand(command);
+        bool containsSuspiciousPatterns = ContainsDangerousPatterns(command);
+        bool isHighFrequency = IsHighFrequency();
+
+        bool isSuspicious = isDangerous || containsSuspiciousPatterns || isHighFrequency;
+
+        string anomalyType = null;
+        if (isHighFrequency) anomalyType = "HighFrequencyCommands";
+        else if (isDangerous) anomalyType = "DangerousCommand";
+        else if (containsSuspiciousPatterns) anomalyType = "SuspiciousPattern";
+
+        var logEntry = new
+        {
+            timestamp = now.ToString("o"),
+            action = isSuspicious ? "SuspiciousCommandDetected" : "CommandExecuted",
+            details = new
+            {
+                command,
+                isSuspicious,
+                anomalyType
+            }
+        };
+
+        string json = JsonSerializer.Serialize(logEntry, new JsonSerializerOptions { WriteIndented = false });
+        await AppendEncryptedLogAsync(json);
+    }
+
+    static void CleanupOldTimestamps()
+    {
+        DateTime threshold = DateTime.UtcNow.AddMinutes(-1);
+        commandTimestamps.RemoveAll(t => t < threshold);
+    }
+
+    static bool IsDangerousCommand(string cmd)
+    {
+        foreach (var dangerous in dangerousCommands)
+        {
+            if (cmd.IndexOf(dangerous, StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+        }
+        return false;
+    }
+
+    static bool ContainsDangerousPatterns(string cmd)
+    {
+        foreach (var pattern in dangerousPatterns)
+        {
+            if (cmd.IndexOf(pattern, StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+        }
+        return false;
+    }
+
+    static bool IsHighFrequency()
+    {
+        return commandTimestamps.Count > 50;
+    }
+
+    static async Task AppendEncryptedLogAsync(string json)
+    {
+        byte[] plaintext = Encoding.UTF8.GetBytes(json + Environment.NewLine);
+
+        byte[] nonce = RandomNumberGenerator.GetBytes(12);
+        byte[] ciphertext = new byte[plaintext.Length];
+        byte[] tag = new byte[16];
+
+        aes.Encrypt(nonce, plaintext, ciphertext, tag);
+
+        using FileStream fs = new FileStream(LogFilePath, FileMode.Append, FileAccess.Write, FileShare.Read);
+
+        await fs.WriteAsync(nonce);
+        await fs.WriteAsync(tag);
+        await fs.WriteAsync(ciphertext);
+    }
+
+    static void ClearSensitiveData(byte[] data)
+    {
+        if (data == null) return;
+        for (int i = 0; i < data.Length; i++) data[i] = 0;
+    }
+}
